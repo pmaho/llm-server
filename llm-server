@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# llm-server — interactive llama.cpp server launcher
+set -euo pipefail
+
+# ─── Load defaults ────────────────────────────────────────────────
+if [[ -f "$HOME/.llmrc" ]]; then
+  source "$HOME/.llmrc"
+else
+  echo "ERROR: ~/.llmrc not found" >&2; exit 1
+fi
+
+# Resolve dirs (handle ~ or variables)
+LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"
+LLAMA_CPP_DIR="${LLAMA_CPP_DIR/#\~/$HOME}"
+LLM_MODEL_DIR="${LLM_MODEL_DIR:-$HOME/models}"
+LLM_MODEL_DIR="${LLM_MODEL_DIR/#\~/$HOME}"
+
+# ─── Helpers ──────────────────────────────────────────────────────
+parse_ctx() {
+  local raw="$1"
+  raw="${raw,,}" # lowercase
+  case "$raw" in
+    *k)  echo $(( ${raw%k} * 1000 )) ;;
+    *m)  echo $(( ${raw%m} * 1000000 )) ;;
+    *[0-9]) echo "$raw" ;;
+    *)   echo "$LLM_CTX" ;;
+  esac
+}
+
+backend_bin() {
+  case "${LLM_BACKEND:-rocm}" in
+    rocm)    echo "$LLAMA_CPP_DIR/build-rocm/bin/llama-server" ;;
+    vulkan)  echo "$LLAMA_CPP_DIR/build-vulkan/bin/llama-server" ;;
+    cpu)     echo "$LLAMA_CPP_DIR/build/bin/llama-server" ;;
+    *)       echo "ERROR: unknown backend '$LLM_BACKEND'" >&2; exit 1 ;;
+  esac
+}
+
+mtp_flags() {
+  local model_path="$1"
+  local fname
+  fname="$(basename "$model_path")"
+
+  case "${LLM_MTP_ENABLED:-auto}" in
+    on)  echo "--spec-type draft-mtp --spec-draft-n-max $LLM_MTP_N_MAX --spec-draft-p-split $LLM_MTP_P_SPLIT" ;;
+    off) echo "" ;;
+    auto)
+      # auto-detect: match MTP in filename only (case-insensitive)
+      if echo "$fname" | grep -qi 'MTP'; then
+        echo "--spec-type draft-mtp --spec-draft-n-max $LLM_MTP_N_MAX --spec-draft-p-split $LLM_MTP_P_SPLIT"
+      fi
+      ;;
+    *)   echo "" ;;
+  esac
+}
+
+# ─── Pick model ───────────────────────────────────────────────────
+FROM_ARG=false
+if [[ $# -gt 0 ]]; then
+  # positional arg passed — skip picker
+  FROM_ARG=true
+  LLM_MODEL="$1"
+  if [[ ! -f "$LLM_MODEL" ]]; then
+    echo "ERROR: model not found: $LLM_MODEL" >&2; exit 1
+  fi
+else
+  # fzf picker — show basenames only
+  MODEL_BASENAME=$(find "$LLM_MODEL_DIR" -maxdepth 1 -name '*.gguf' -printf '%f\n' | fzf \
+    --prompt="Model: " \
+    --no-sort \
+    --preview 'echo "Size: $(du -h "$LLM_MODEL_DIR/{1}" 2>/dev/null | cut -f1)"' \
+    --preview-window=down:3:wrap \
+    2>/dev/null)
+
+  if [[ -z "$MODEL_BASENAME" ]]; then
+    echo "Cancelled." >&2; exit 0
+  fi
+  LLM_MODEL="$LLM_MODEL_DIR/$MODEL_BASENAME"
+fi
+
+# Compute once, reuse everywhere
+MODEL_BASENAME="${MODEL_BASENAME:-$(basename "$LLM_MODEL")}"
+
+# ─── Context size ─────────────────────────────────────────────────
+if [[ "$FROM_ARG" == "false" ]]; then
+  read -rp "Context size? [$LLM_CTX] " ctx_input 2>/dev/null || ctx_input=""
+  LLM_CTX="$(parse_ctx "${ctx_input:-}")"
+fi
+
+# ─── Build command ────────────────────────────────────────────────
+BIN="$(backend_bin)"
+if [[ ! -x "$BIN" ]]; then
+  echo "ERROR: binary not found or not executable: $BIN" >&2; exit 1
+fi
+
+CMD=("$BIN")
+
+# model
+CMD+=("--model" "$LLM_MODEL")
+
+# server
+CMD+=("--port" "$LLM_PORT")
+
+# context & generation
+CMD+=("--ctx-size" "$LLM_CTX")
+CMD+=("--n-predict" "${LLM_N_PREDICT:-2048}")
+CMD+=("--n-gpu-layers" "${LLM_GPU_LAYERS:-999}")
+
+# batch
+CMD+=("--batch-size" "${LLM_BATCH:-2048}")
+CMD+=("--ubatch-size" "${LLM_UBATCH:-512}")
+
+# cache
+#CMD+=("--cache-repository-ram" "${LLM_CACHE_RAM:-8192}")
+
+# threads
+CMD+=("--threads" "${LLM_THREADS:-8}")
+CMD+=("--threads-batch" "${LLM_THREADS_BATCH:-16}")
+
+# kv cache types
+CMD+=("--cache-type-k" "${LLM_CACHE_TYPE_K:-f16}")
+CMD+=("--cache-type-v" "${LLM_CACHE_TYPE_V:-f16}")
+
+# features
+CMD+=(--flash-attn "${LLM_FLASH_ATTN:-auto}")
+[[ "${LLM_WARMUP:-off}" == "on" ]] && CMD+=(--warmup) || CMD+=(--no-warmup)
+[[ "${LLM_LOG_DISABLE:-off}" == "on" ]] && CMD+=(--log-disable)
+[[ "${LLM_LOG_PREFIX:-off}" == "on" ]] && CMD+=(--log-prefix)
+
+# MTP / speculative decoding (auto-detect only on "MTP" in filename)
+MTP="$(mtp_flags "$LLM_MODEL")"
+if [[ -n "$MTP" ]]; then
+  # shellcheck disable=SC2086
+  CMD+=($MTP)
+fi
+
+# ─── Print summary ────────────────────────────────────────────────
+echo ""
+echo "┌─ llama-server ──────────────────────────────────"
+echo "│ Model:    $MODEL_BASENAME"
+echo "│ Context:  $LLM_CTX"
+echo "│ Port:     $LLM_PORT"
+echo "│ Backend:  ${LLM_BACKEND:-rocm}"
+if [[ -n "$MTP" ]]; then
+  echo "│ MTP:      ON (--spec-type draft-mtp n_max=$LLM_MTP_N_MAX p_split=$LLM_MTP_P_SPLIT)"
+else
+  echo "│ MTP:      OFF"
+fi
+echo "└────────────────────────────────────────────────"
+echo ""
+
+# ─── Set device env ──────────────────────────────────────────────
+case "${LLM_BACKEND:-rocm}" in
+  rocm)
+    [[ "${LLM_VMM:-0}" == "1" ]] && export HSA_ENABLE_SDMA=0
+    [[ -n "${LLM_HIP_DEVICES:-}" ]] && export HIP_VISIBLE_DEVICES="$LLM_HIP_DEVICES"
+    ;;
+  vulkan)
+    [[ -n "${LLM_VK_DEVICES:-}" ]] && export VK_VISIBLE_DEVICES="$LLM_VK_DEVICES"
+    ;;
+esac
+
+# ─── Launch ──────────────────────────────────────────────────────
+exec "${CMD[@]}"

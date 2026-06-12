@@ -1,0 +1,42 @@
+# llm-server defaults
+# Source by ~/bin/llm-server — edit here instead of the script.
+
+# Backend & GPU
+LLAMA_CPP_DIR=$HOME/llama.cpp
+LLM_BACKEND=rocm
+LLM_HIP_DEVICES=0,1
+LLM_VK_DEVICES=0,1
+LLM_VMM=0
+
+# Model & Server
+LLM_MODEL_DIR=$HOME/models
+LLM_PORT=8080
+
+# Context & Generation
+LLM_CTX=64000
+LLM_N_PREDICT=2048
+LLM_GPU_LAYERS=999
+
+# Batch & Cache
+LLM_BATCH=2048
+LLM_UBATCH=512
+LLM_CACHE_RAM=8192
+
+# Threads
+LLM_THREADS=8
+LLM_THREADS_BATCH=16
+
+# KV Cache Types
+LLM_CACHE_TYPE_K=f16
+LLM_CACHE_TYPE_V=f16
+
+# Features
+LLM_FLASH_ATTN=on
+LLM_WARMUP=off
+LLM_LOG_DISABLE=off
+LLM_LOG_PREFIX=off
+
+# MTP / Speculative Decoding (auto = detect from filename, on = always, off = never)
+LLM_MTP_ENABLED=auto
+LLM_MTP_N_MAX=3
+LLM_MTP_P_SPLIT=0.10
