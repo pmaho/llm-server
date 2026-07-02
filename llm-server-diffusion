@@ -3,18 +3,16 @@
 # Uses llama-diffusion-gemma-server with ROCm-compatible flags.
 set -euo pipefail
 
-# ─── Load defaults ────────────────────────────────────────────────
-if [[ -f "$HOME/.llmrc" ]]; then
-  source "$HOME/.llmrc"
+# ─── Load shared library ──────────────────────────────────────────
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LLM_SERVER_LIB="${SCRIPT_DIR}/../.llm-server-lib"
+if [[ -f "$LLM_SERVER_LIB" ]]; then
+  source "$LLM_SERVER_LIB"
+elif [[ -f "$HOME/.llm-server-lib" ]]; then
+  source "$HOME/.llm-server-lib"
 else
-  echo "ERROR: ~/.llmrc not found" >&2; exit 1
+  echo "ERROR: ~/.llm-server-lib not found" >&2; exit 1
 fi
-
-# Resolve dirs
-LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"
-LLAMA_CPP_DIR="${LLAMA_CPP_DIR/#\~/$HOME}"
-LLM_MODEL_DIR="${LLM_MODEL_DIR:-$HOME/models}"
-LLM_MODEL_DIR="${LLM_MODEL_DIR/#\~/$HOME}"
 
 # ─── Diffusion defaults ──────────────────────────────────────────
 DIFFUSION_STEPS="${LLM_DIFFUSION_STEPS:-48}"
@@ -27,48 +25,7 @@ DIFFUSION_VISUAL="${LLM_DIFFUSION_VISUAL:-off}"
 # ROCm workaround flags (disabled GPU features that crash on ROCm)
 DIFFUSION_ROCM_FLAGS="${LLM_DIFFUSION_ROCM_FLAGS:---no-diffusion-gpu-sampling --no-diffusion-device-selfcond --no-diffusion-device-denoise-loop}"
 
-# ─── Helpers ──────────────────────────────────────────────
-pick_with_fzf() {
-  local prompt="$1"
-  local items="$2"
-  local preview_cmd="${3:-}"
-
-  if command -v fzf &>/dev/null; then
-    if [[ -n "$preview_cmd" ]]; then
-      echo "$items" | fzf --prompt="$prompt " --no-sort --preview "$preview_cmd" --preview-window=down:3:wrap 2>/dev/null
-    else
-      echo "$items" | fzf --prompt="$prompt " --no-sort 2>/dev/null
-    fi
-  else
-    # Fallback: numbered menu
-    local -a list=()
-    while IFS= read -r line; do
-      list+=("$line")
-    done <<< "$items"
-
-    local i=1
-    for item in "${list[@]}"; do
-      echo "$i) $item"
-      ((i++))
-    done
-    echo ""
-    read -rp "Pick [1-$((i-1))]: " choice
-    [[ -n "$choice" && "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le "${#list[@]}" ]] && echo "${list[$((choice-1))]}" || echo ""
-  fi
-}
-
-────────
-parse_ctx() {
-  local raw="$1"
-  raw="${raw,,}"
-  case "$raw" in
-    *k)  local n="${raw%k}"; [[ -n "$n" ]] && echo $(( n * 1000 )) || echo "$LLM_CTX" ;;
-    *m)  echo $(( ${raw%m} * 1000000 )) ;;
-    *[0-9]) echo "$raw" ;;
-    *)   echo "$LLM_CTX" ;;
-  esac
-}
-
+# ─── Diffusion binary resolver ───────────────────────────────────
 diffusion_bin() {
   case "${LLM_BACKEND:-rocm}" in
     rocm)    echo "$LLAMA_CPP_DIR/build-rocm/bin/llama-diffusion-gemma-server" ;;
@@ -78,11 +35,11 @@ diffusion_bin() {
   esac
 }
 
+# ─── Resolve diffusion model name to path ─────────────────────────
 resolve_diffusion_model() {
   local input="$1"
   local model_dir="${LLM_MODEL_DIR}"
 
-  # shorthand names
   case "$input" in
     diffgemma|dgemma|diffusiongemma|diffusion)
       find "$model_dir" -maxdepth 1 -name "diffusiongemma*" -type f | head -1
@@ -90,14 +47,10 @@ resolve_diffusion_model() {
       ;;
   esac
 
-  # exact path
   [[ -f "$input" ]] && echo "$input" && return
-
-  # search in model dir
   local match
   match=$(find "$model_dir" -maxdepth 1 -type f -iname "*$input*" | head -n1)
   [[ -n "$match" ]] && echo "$match" && return
-
   return 1
 }
 
@@ -110,9 +63,7 @@ if [[ $# -gt 0 ]]; then
     echo "ERROR: model not found: $LLM_MODEL" >&2; exit 1
   fi
 else
-  # Diffusion model picker (fzf with preview, or numbered fallback)
   MODEL_BASENAME=$(pick_with_fzf "Diffusion Model" "$(find "$LLM_MODEL_DIR" -maxdepth 1 -name '*.gguf' -printf '%f\n')" 'echo "Size: $(du -h "$LLM_MODEL_DIR/{1}" 2>/dev/null | cut -f1)"')
-
   if [[ -z "$MODEL_BASENAME" ]]; then
     echo "Cancelled." >&2; exit 0
   fi
@@ -134,33 +85,21 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 CMD=("$BIN")
-
-# model
 CMD+=(--model "$LLM_MODEL")
-
-# server
 CMD+=(--port "${LLM_DIFFUSION_PORT:-$LLM_PORT}")
-
-# context & generation
 CMD+=(--ctx-size "$LLM_CTX")
 CMD+=(--n-predict "${LLM_N_PREDICT:-2048}")
 CMD+=(--n-gpu-layers "${LLM_GPU_LAYERS:-999}")
-
-# batch
 CMD+=(--batch-size "${LLM_BATCH:-2048}")
 CMD+=(--ubatch-size "${LLM_UBATCH:-512}")
-
-# threads
 CMD+=(--threads "${LLM_THREADS:-8}")
 CMD+=(--threads-batch "${LLM_THREADS_BATCH:-16}")
-
-# cache
 CMD+=(--cache-type-k "${LLM_CACHE_TYPE_K:-q8_0}")
 CMD+=(--cache-type-v "${LLM_CACHE_TYPE_V:-q8_0}")
-
-# features
 CMD+=(--flash-attn "${LLM_FLASH_ATTN:-on}")
-[[ "${LLM_LOG_DISABLE:-off}" == "on" ]] && CMD+=(--log-disable)
+
+# Log flags (from library)
+eval "$(log_flags)"
 
 # ─── Diffusion-specific flags ────────────────────────────────────
 CMD+=(--diffusion-steps "$DIFFUSION_STEPS")
@@ -188,16 +127,6 @@ echo "│ ROCm flags:   ON"
 echo "└───────────────────────────────────────────────"
 echo ""
 
-# ─── Set device env ──────────────────────────────────────────────
-case "${LLM_BACKEND:-rocm}" in
-  rocm)
-    [[ "${LLM_VMM:-0}" == "1" ]] && export HSA_ENABLE_SDMA=0
-    [[ -n "${LLM_HIP_DEVICES:-}" ]] && export HIP_VISIBLE_DEVICES="$LLM_HIP_DEVICES"
-    ;;
-  vulkan)
-    [[ -n "${LLM_VK_DEVICES:-}" ]] && export VK_VISIBLE_DEVICES="$LLM_VK_DEVICES"
-    ;;
-esac
-
-# ─── Launch ──────────────────────────────────────────────────────
+# ─── Device env + Launch ──────────────────────────────────────────
+setup_device_env
 exec "${CMD[@]}"

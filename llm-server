@@ -2,60 +2,18 @@
 # llm-server — interactive llama.cpp server launcher
 set -euo pipefail
 
-# ─── Load defaults ────────────────────────────────────────────────
-if [[ -f "$HOME/.llmrc" ]]; then
-  source "$HOME/.llmrc"
+# ─── Load shared library ──────────────────────────────────────────
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LLM_SERVER_LIB="${SCRIPT_DIR}/../.llm-server-lib"
+if [[ -f "$LLM_SERVER_LIB" ]]; then
+  source "$LLM_SERVER_LIB"
+elif [[ -f "$HOME/.llm-server-lib" ]]; then
+  source "$HOME/.llm-server-lib"
 else
-  echo "ERROR: ~/.llmrc not found" >&2; exit 1
+  echo "ERROR: ~/.llm-server-lib not found" >&2; exit 1
 fi
 
-# Resolve dirs (handle ~ or variables)
-LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"
-LLAMA_CPP_DIR="${LLAMA_CPP_DIR/#\~/$HOME}"
-LLM_MODEL_DIR="${LLM_MODEL_DIR:-$HOME/models}"
-LLM_MODEL_DIR="${LLM_MODEL_DIR/#\~/$HOME}"
-
-# ─── Helpers ──────────────────────────────────────────────────────
-pick_with_fzf() {
-  local prompt="$1"
-  local items="$2"
-  local preview_cmd="${3:-}"
-
-  if command -v fzf &>/dev/null; then
-    if [[ -n "$preview_cmd" ]]; then
-      echo "$items" | fzf --prompt="$prompt " --no-sort --preview "$preview_cmd" --preview-window=down:3:wrap 2>/dev/null
-    else
-      echo "$items" | fzf --prompt="$prompt " --no-sort 2>/dev/null
-    fi
-  else
-    # Fallback: numbered menu
-    local -a list=()
-    while IFS= read -r line; do
-      list+=("$line")
-    done <<< "$items"
-
-    local i=1
-    for item in "${list[@]}"; do
-      echo "$i) $item"
-      ((i++))
-    done
-    echo ""
-    read -rp "Pick [1-$((i-1))]: " choice
-    [[ -n "$choice" && "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le "${#list[@]}" ]] && echo "${list[$((choice-1))]}" || echo ""
-  fi
-}
-
-parse_ctx() {
-  local raw="$1"
-  raw="${raw,,}" # lowercase
-  case "$raw" in
-    *k)  local n="${raw%k}"; [[ -n "$n" ]] && echo $(( n * 1000 )) || echo "$LLM_CTX" ;;
-    *m)  echo $(( ${raw%m} * 1000000 )) ;;
-    *[0-9]) echo "$raw" ;;
-    *)   echo "$LLM_CTX" ;;
-  esac
-}
-
+# ─── Backend binary resolver ──────────────────────────────────────
 backend_bin() {
   case "${LLM_BACKEND:-rocm}" in
     rocm)    echo "$LLAMA_CPP_DIR/build-rocm/bin/llama-server" ;;
@@ -75,68 +33,102 @@ backend_bin() {
 
 # ─── Drafter auto-detection ───────────────────────────────────────
 # Find a companion drafter GGUF for the main model.
-# Looks for: <stem>-MTP*.gguf or <stem>-assistant*.gguf in model dir.
-# Verifies via GGUF KV metadata when present; falls back to size check.
 find_drafter_model() {
   local main_model="$1"
   local main_stem
   main_stem="$(basename "$main_model" .gguf)"
+  local base_stem
+  base_stem="$(echo "$main_stem" | sed -E 's/[.-](Q[0-9]|IQ[0-9]|MXFP[0-9]|MTP|assistant).*//')"
   local model_dir
   model_dir="$(dirname "$main_model")"
 
-  # Explicit path takes priority
   if [[ -n "${LLM_MTP_DRAFT_MODEL:-}" ]] && [[ -f "$LLM_MTP_DRAFT_MODEL" ]]; then
     echo "$LLM_MTP_DRAFT_MODEL"
     return 0
   fi
 
-  # Auto-detect: scan model_dir for companion files
   local candidate=""
   local pattern
-  for pattern in "${main_stem}-MTP*.gguf" "${main_stem}-assistant*.gguf"; do
-    candidate=$(find "$model_dir" -maxdepth 1 -name "$pattern" 2>/dev/null | head -1)
+  for pattern in "mtp-${base_stem}*.gguf" "${base_stem}-mtp*.gguf" "${base_stem}-assistant*.gguf" "${main_stem}-MTP*.gguf" "${main_stem}-assistant*.gguf"; do
+    candidate=$(find "$model_dir" -maxdepth 1 -iname "$pattern" 2>/dev/null | head -1)
     [[ -n "$candidate" ]] && break
   done
 
   [[ -z "$candidate" ]] && return 1
 
-  # Verify: check GGUF architecture is a drafter
-  local arch
-  arch=$(python3 -c "
-import sys, struct
-path = '$candidate'
-with open(path, 'rb') as f:
-    magic = f.read(4)
-    if magic != b'GGUF': sys.exit(1)
-    f.read(4)  # version
-    f.read(8)  # n_tensors
-    n_kv = struct.unpack('<Q', f.read(8))[0]
-    for _ in range(n_kv):
-        klen = struct.unpack('<Q', f.read(8))[0]
-        k = f.read(klen).decode('utf-8')
-        vtype = struct.unpack('<I', f.read(4))[0]
-        if vtype <= 8:
-            slen = struct.unpack('<Q', f.read(8))[0]
-            v = f.read(slen).decode('utf-8')
-            if k == 'general.architecture':
-                print(v)
-                sys.exit(0)
-        else:
-            f.seek(8, 1)
-    sys.exit(1)
-" 2>/dev/null) || true
+  # Skip if candidate is the main model itself
+  [[ "$candidate" == "$main_model" ]] && return 1
 
-  if [[ -n "$arch" ]]; then
-    # Drafter architectures contain "assistant" or "draft"
-    if echo "$arch" | grep -qiE 'assistant|draft'; then
-      echo "$candidate"
-      return 0
-    else
-      return 1  # not a drafter
+  # Size guard: reject candidates that are too large relative to main model.
+  # A real drafter/MTP head should be much smaller than the main model.
+  # Default threshold: 25% of main model size. Override with LLM_DRAFT_MAX_SIZE_RATIO.
+  local main_bytes cand_bytes
+  main_bytes=$(stat -c%s "$main_model" 2>/dev/null || echo 0)
+  cand_bytes=$(stat -c%s "$candidate" 2>/dev/null || echo 0)
+  local max_ratio="${LLM_DRAFT_MAX_SIZE_RATIO:-0.25}"
+  if [[ "$main_bytes" -gt 0 ]] && [[ "$cand_bytes" -gt 0 ]]; then
+    if awk "BEGIN { exit !($cand_bytes > $main_bytes * $max_ratio) }"; then
+      return 1
     fi
   fi
 
-  # Fallback: if file is < 1 GB, likely a drafter
+  # Accept if filename signals drafter/MTP/assistant
+  local fname_lower
+  fname_lower="$(basename "$candidate")"
+  fname_lower="${fname_lower,,}"
+  if [[ "$fname_lower" =~ (mtp|assistant|draft) ]]; then
+    echo "$candidate"
+    return 0
+  fi
+
+  local arch
+  arch=$(python3 -c '
+import sys, struct
+path = sys.argv[1]
+with open(path, "rb") as f:
+    magic = f.read(4)
+    if magic != b"GGUF": sys.exit(1)
+    f.read(4)
+    f.read(8)
+    n_kv = struct.unpack("<Q", f.read(8))[0]
+    scalar_sizes = {0:1, 1:1, 2:2, 3:2, 4:4, 5:4, 6:4, 7:1}
+    for _ in range(n_kv):
+        klen = struct.unpack("<Q", f.read(8))[0]
+        k = f.read(klen).decode("utf-8")
+        vtype = struct.unpack("<I", f.read(4))[0]
+        if vtype == 8:
+            slen = struct.unpack("<Q", f.read(8))[0]
+            v = f.read(slen).decode("utf-8")
+            if k == "general.architecture":
+                print(v)
+                sys.exit(0)
+        elif vtype == 9:
+            arr_type = struct.unpack("<I", f.read(4))[0]
+            arr_len = struct.unpack("<Q", f.read(8))[0]
+            if arr_type == 8:
+                for _ in range(arr_len):
+                    slen = struct.unpack("<Q", f.read(8))[0]
+                    f.read(slen)
+            elif arr_type in scalar_sizes:
+                f.read(arr_len * scalar_sizes[arr_type])
+            else:
+                sys.exit(1)
+        elif vtype in scalar_sizes:
+            f.read(scalar_sizes[vtype])
+        else:
+            sys.exit(1)
+    sys.exit(1)
+' "$candidate" 2>/dev/null) || true
+
+  if [[ -n "$arch" ]]; then
+    if echo "$arch" | grep -qiE 'assistant|draft|mtp'; then
+      echo "$candidate"
+      return 0
+    else
+      return 1
+    fi
+  fi
+
   local size_bytes
   size_bytes=$(stat -c%s "$candidate" 2>/dev/null || echo 0)
   if [[ "$size_bytes" -lt 1073741824 ]]; then
@@ -147,13 +139,13 @@ with open(path, 'rb') as f:
   return 1
 }
 
-# ─── Speculative decoding flags (built-in MTP + drafter model + ngram) ──────────────────────
+# ─── Speculative decoding flags ────────────────────────────────────
 mtp_flags() {
   local model_path="$1"
   local fname
   fname="$(basename "$model_path")"
 
-  # --- Mode 1: Drafter model (Gemma 4) ---
+  # Drafter model (Gemma 4)
   if [[ "${LLM_MTP_DRAFT_ENABLED:-auto}" != "off" ]]; then
     local drafter=""
     if [[ "${LLM_MTP_DRAFT_ENABLED:-auto}" = "on" ]]; then
@@ -172,73 +164,104 @@ mtp_flags() {
     fi
   fi
 
-  # --- Mode 2: Built-in MTP (Qwen 3.6 MoE) ---
+  # Built-in MTP (Qwen 3.6 MoE)
   case "${LLM_MTP_ENABLED:-auto}" in
     on)
       echo "--spec-type draft-mtp --spec-draft-n-max ${LLM_MTP_N_MAX:-3} --spec-draft-p-split ${LLM_MTP_P_SPLIT:-0.10}"
       return 0
       ;;
-    off)
-      ;;
+    off) ;;
     auto)
       if echo "$fname" | grep -qi 'MTP'; then
         echo "--spec-type draft-mtp --spec-draft-n-max ${LLM_MTP_N_MAX:-3} --spec-draft-p-split ${LLM_MTP_P_SPLIT:-0.10}"
         return 0
       fi
       ;;
-    *)
-      ;;
   esac
 
-  # --- Mode 3: Ngram speculation (no extra model needed) ---
+  # Ngram speculation
   case "${LLM_NGRAM_ENABLED:-on}" in
-    on)
-      echo "--spec-type ${LLM_NGRAM_TYPE:-ngram-mod} --spec-draft-n-max ${LLM_NGRAM_N_MAX:-12}"
+    on|auto)
+      local nt="${LLM_NGRAM_TYPE:-ngram-mod}"
+      case "$nt" in
+        ngram-mod|ngram-cache)
+          echo "--spec-type $nt --spec-ngram-mod-n-max ${LLM_NGRAM_N_MAX:-12} --spec-ngram-mod-n-min ${LLM_NGRAM_N_MIN:-3} --spec-ngram-mod-n-match ${LLM_NGRAM_N_MATCH:-24}"
+          ;;
+        ngram-simple)
+          echo "--spec-type $nt --spec-ngram-simple-size-n ${LLM_NGRAM_SIZE_N:-8} --spec-ngram-simple-size-m ${LLM_NGRAM_SIZE_M:-2} --spec-ngram-simple-min-hits ${LLM_NGRAM_MIN_HITS:-1}"
+          ;;
+        ngram-map-k)
+          echo "--spec-type $nt --spec-ngram-map-k-size-n ${LLM_NGRAM_SIZE_N:-8} --spec-ngram-map-k-size-m ${LLM_NGRAM_SIZE_M:-2} --spec-ngram-map-k-min-hits ${LLM_NGRAM_MIN_HITS:-1}"
+          ;;
+        ngram-map-k4v)
+          echo "--spec-type $nt --spec-ngram-map-k4v-size-n ${LLM_NGRAM_SIZE_N:-8} --spec-ngram-map-k4v-size-m ${LLM_NGRAM_SIZE_M:-2} --spec-ngram-map-k4v-min-hits ${LLM_NGRAM_MIN_HITS:-1}"
+          ;;
+        *)
+          echo "--spec-type $nt"
+          ;;
+      esac
       return 0
       ;;
     off)
       echo ""
       return 0
       ;;
-    auto)
-      # Enable ngram as fallback when nothing else matched
-      echo "--spec-type ${LLM_NGRAM_TYPE:-ngram-mod} --spec-draft-n-max ${LLM_NGRAM_N_MAX:-12}"
-      return 0
-      ;;
-    *)
-      echo ""
-      return 0
-      ;;
   esac
+}
+
+# ─── mmproj auto-detection ────────────────────────────────────────
+find_mmproj() {
+  local model_path="$1"
+  local model_dir="$LLM_MODEL_DIR"
+  local model_base
+  model_base="$(basename "$model_path" .gguf)"
+
+  # Strip quant/MTP/assistant tags (both - and . separators)
+  local arch
+  arch=$(echo "$model_base" | sed -E 's/[.-](Q[0-9]|IQ[0-9]|MXFP[0-9]|MTP|assistant).*//')
+
+  local candidate
+
+  # Prefix convention: mmproj-<arch>*.gguf
+  candidate=$(find "$model_dir" -maxdepth 1 -name "mmproj-${arch}*.gguf" 2>/dev/null | head -1)
+  [[ -n "$candidate" ]] && { echo "$candidate"; return 0; }
+
+  # Suffix convention: <arch>-mmproj*.gguf
+  candidate=$(find "$model_dir" -maxdepth 1 -name "${arch}-mmproj*.gguf" 2>/dev/null | head -1)
+  [[ -n "$candidate" ]] && { echo "$candidate"; return 0; }
+
+  # Size-based fallback (dynamic extraction)
+  local size
+  size=$(echo "$model_base" | grep -oP '[0-9]+\.?[0-9]*B' | head -1)
+  [[ -n "$size" ]] && {
+    candidate=$(find "$model_dir" -maxdepth 1 -name "mmproj-*${size}*.gguf" 2>/dev/null | head -1)
+    [[ -n "$candidate" ]] && { echo "$candidate"; return 0; }
+  }
+
+  return 1
 }
 
 # ─── Pick model ───────────────────────────────────────────────────
 FROM_ARG=false
 if [[ $# -gt 0 ]]; then
-  # positional arg passed — skip picker
   FROM_ARG=true
   LLM_MODEL="$1"
   if [[ ! -f "$LLM_MODEL" ]]; then
     echo "ERROR: model not found: $LLM_MODEL" >&2; exit 1
   fi
 else
-  # Model picker (fzf with preview, or numbered fallback)
   MODEL_BASENAME=$(pick_with_fzf "Model" "$(find "$LLM_MODEL_DIR" -maxdepth 1 -name '*.gguf' -printf '%f\n')" 'echo "Size: $(du -h "$LLM_MODEL_DIR/{1}" 2>/dev/null | cut -f1)"')
-
   if [[ -z "$MODEL_BASENAME" ]]; then
     echo "Cancelled." >&2; exit 0
   fi
   LLM_MODEL="$LLM_MODEL_DIR/$MODEL_BASENAME"
 fi
 
-# Compute once, reuse everywhere
 MODEL_BASENAME="${MODEL_BASENAME:-$(basename "$LLM_MODEL")}"
 
-# ─── Context size ─────────────────────────────────────────────────
-if [[ "$FROM_ARG" == "false" ]]; then
-  read -rp "Context size? [$LLM_CTX] " ctx_input 2>/dev/null || ctx_input=""
-  LLM_CTX="$(parse_ctx "${ctx_input:-}")"
-fi
+# ─── Context size (always prompt) ─────────────────────────────────
+read -rp "Context size? [$LLM_CTX] " ctx_input 2>/dev/null || ctx_input=""
+LLM_CTX="$(parse_ctx "${ctx_input:-}")"
 
 # ─── Build command ────────────────────────────────────────────────
 BIN="$(backend_bin)"
@@ -247,57 +270,37 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 CMD=("$BIN")
-
-# model
 CMD+=("--model" "$LLM_MODEL")
-
-# server
 CMD+=("--port" "$LLM_PORT")
-
-# context & generation
 CMD+=("--ctx-size" "$LLM_CTX")
 CMD+=("--n-predict" "${LLM_N_PREDICT:-2048}")
 CMD+=("--n-gpu-layers" "${LLM_GPU_LAYERS:-999}")
-
-# batch
 CMD+=("--batch-size" "${LLM_BATCH:-2048}")
 CMD+=("--ubatch-size" "${LLM_UBATCH:-512}")
-
-# cache
-#CMD+=("--cache-repository-ram" "${LLM_CACHE_RAM:-8192}")
-
-# threads
 CMD+=("--threads" "${LLM_THREADS:-8}")
 CMD+=("--threads-batch" "${LLM_THREADS_BATCH:-16}")
-
-# kv cache types
 CMD+=("--cache-type-k" "${LLM_CACHE_TYPE_K:-f16}")
 CMD+=("--cache-type-v" "${LLM_CACHE_TYPE_V:-f16}")
 
-# Jinja chat template (froggeric Qwen fixed template, v20)
+# Jinja chat template
 LLM_CHAT_TEMPLATE="${LLM_CHAT_TEMPLATE:-$HOME/qwen_chat_template.jinja}"
 if [[ -f "$LLM_CHAT_TEMPLATE" ]]; then
   CMD+=(--jinja --chat-template-file "$LLM_CHAT_TEMPLATE")
 fi
 
-# features
 CMD+=(--flash-attn "${LLM_FLASH_ATTN:-auto}")
-if [[ "${LLM_WARMUP:-off}" == "on" ]]; then
-  CMD+=(--warmup)
-else
-  CMD+=(--no-warmup)
-fi
-[[ "${LLM_LOG_DISABLE:-off}" == "on" ]] && CMD+=(--log-disable)
-[[ "${LLM_LOG_PREFIX:-off}" == "on" ]] && CMD+=(--log-prefix)
+[[ "${LLM_WARMUP:-off}" == "on" ]] && CMD+=(--warmup) || CMD+=(--no-warmup)
 
-# MTP / speculative decoding (built-in MTP, drafter model, or ngram)
-MTP_MODE=""  # "built-in", "drafter", "ngram", or ""
+# Log flags (from library)
+eval "$(log_flags)"
+
+# Speculative decoding
+MTP_MODE=""
 MTP_DRAFTER=""
 MTP="$(mtp_flags "$LLM_MODEL")"
 if [[ -n "$MTP" ]]; then
   # shellcheck disable=SC2086
   CMD+=($MTP)
-  # Determine mode for summary
   if echo "$MTP" | grep -q -- '--spec-draft-model'; then
     MTP_MODE="drafter"
     MTP_DRAFTER=$(echo "$MTP" | grep -oP '(?<=--spec-draft-model )\S+')
@@ -308,41 +311,14 @@ if [[ -n "$MTP" ]]; then
   fi
 fi
 
-# ─── Auto-detect mmproj ─────────────────────────────────────────────
-find_mmproj() {
-  local model_path="$1"
-  local model_dir="$LLM_MODEL_DIR"
-  local model_base
-  model_base="$(basename "$model_path" .gguf)"
-
-  # Strategy 1: exact architecture match (e.g. mmproj-Qwen3.6-35B-A3B*.gguf)
-  local arch
-  arch=$(echo "$model_base" | sed -E 's/-(Q[0-9]|IQ[0-9]|MXFP[0-9]|MTP|assistant).*//')
-  local candidate
-  candidate=$(find "$model_dir" -maxdepth 1 -name "mmproj-${arch}*.gguf" 2>/dev/null | head -1)
-  [[ -n "$candidate" ]] && { echo "$candidate"; return 0; }
-
-  # Strategy 2: match by param count (e.g. 35B, 27B, 8B)
-  local size
-  size=$(echo "$model_base" | grep -oP '(35B|27B|8B|14B|70B|405B)' | head -1)
-  [[ -n "$size" ]] && {
-    candidate=$(find "$model_dir" -maxdepth 1 -name "mmproj-*${size}*.gguf" 2>/dev/null | head -1)
-    [[ -n "$candidate" ]] && { echo "$candidate"; return 0; }
-  }
-
-  return 1
-}
-
-# ─── Auto-detect mmproj (if corresponding projector exists) ──────────
+# ─── mmproj ───────────────────────────────────────────────────────
 MMMOBJ=""
 if [[ -z "${LLM_MMPROJ:-}" ]]; then
-  # Auto-detect: look for mmproj matching this model
   local_mmproj=$(find_mmproj "$LLM_MODEL" 2>/dev/null) || true
   if [[ -n "${local_mmproj:-}" ]]; then
     MMMOBJ="$local_mmproj"
   fi
 else
-  # User-set explicit path takes priority
   MMMOBJ="$LLM_MMPROJ"
 fi
 
@@ -363,28 +339,18 @@ echo "│ Context:  $LLM_CTX"
 echo "│ Port:     $LLM_PORT"
 echo "│ Backend:  ${LLM_BACKEND:-rocm}"
 if [[ "$MTP_MODE" = "built-in" ]]; then
-  echo "│ MTP:      ON (built-in, n_max=$LLM_MTP_N_MAX p_split=$LLM_MTP_P_SPLIT)"
+  echo "│ MTP:      ON (built-in, n_max=${LLM_MTP_N_MAX:-3} p_split=${LLM_MTP_P_SPLIT:-0.10})"
 elif [[ "$MTP_MODE" = "drafter" ]]; then
   echo "│ MTP:      ON (drafter, n_max=${LLM_MTP_DRAFT_N_MAX:-3})"
 elif [[ "$MTP_MODE" = "ngram" ]]; then
-  echo "│ Ngram:    ON (n_max=${LLM_NGRAM_N_MAX:-12})"
+  echo "│ Ngram:    ON (${LLM_NGRAM_TYPE:-ngram-mod}, n_max=${LLM_NGRAM_N_MAX:-12})"
 else
   echo "│ MTP:      OFF"
 fi
 echo "└────────────────────────────────────────────────"
 echo ""
 
-# ─── Set device env ──────────────────────────────────────────────
-case "${LLM_BACKEND:-rocm}" in
-  rocm)
-    [[ "${LLM_VMM:-0}" == "1" ]] && export HSA_ENABLE_SDMA=0
-    [[ -n "${LLM_HIP_DEVICES:-}" ]] && export HIP_VISIBLE_DEVICES="$LLM_HIP_DEVICES"
-    ;;
-  vulkan)
-    [[ -n "${LLM_VK_DEVICES:-}" ]] && export VK_VISIBLE_DEVICES="$LLM_VK_DEVICES"
-    ;;
-esac
-
-# ─── Launch ──────────────────────────────────────────────────────
+# ─── Device env + Launch ──────────────────────────────────────────
+setup_device_env
 [[ -n "${MMMOBJ:-}" ]] && CMD+=(--mmproj "$MMMOBJ")
 exec "${CMD[@]}"
