@@ -1,0 +1,81 @@
+# llm-server defaults
+# Source by ~/bin/llm-server — edit here instead of the script.
+
+# Backend & GPU
+LLAMA_CPP_DIR=$HOME/llama.cpp
+LLM_BACKEND=${LLM_BACKEND:-rocm}
+LLM_HIP_DEVICES=0,1
+LLM_VK_DEVICES=0,1
+LLM_NUMA=isolate
+LLM_VMM=0
+
+# Model & Server
+LLM_MODEL_DIR=$HOME/models
+LLM_PORT=8080
+
+# Context & Generation
+LLM_CTX=65536
+LLM_N_PREDICT=2048
+LLM_GPU_LAYERS=999
+
+# Batch & Cache
+LLM_BATCH=1024
+LLM_UBATCH=256
+
+# Threads
+LLM_THREADS=16
+LLM_THREADS_BATCH=16
+
+# KV Cache Types (f16 = fastest swap; q8_0 too slow with large ctx + MTP)
+LLM_CACHE_TYPE_K=f16
+LLM_CACHE_TYPE_V=f16
+
+# Slots & Batching (--slots/--no-slots toggle; avoids KV swap cascade with MTP)
+LLM_SLOTS=off
+LLM_CONT_BATCHING=${LLM_CONT_BATCHING:-on}
+
+# Features
+LLM_FLASH_ATTN=on
+LLM_WARMUP=off
+LLM_LOG_DISABLE=off
+LLM_LOG_PREFIX=off
+
+# MTP / Speculative Decoding
+# Three modes (priority: drafter > mtp > ngram):
+#   1. Built-in MTP (Qwen 3.6 MoE) — MTP heads inside the main model
+#   2. Drafter model (Gemma 4) — separate companion GGUF file
+#   3. Ngram — statistical token patterns, no extra model needed
+#
+# LLM_MTP_ENABLED: auto | on | off (built-in MTP detection)
+# LLM_MTP_DRAFT_ENABLED: auto | on | off (separate drafter model detection)
+# LLM_MTP_DRAFT_MODEL: explicit path to drafter GGUF (overrides auto)
+# LLM_NGRAM_ENABLED: auto | on | off (ngram speculation)
+
+LLM_MTP_ENABLED=${LLM_MTP_ENABLED:-auto}
+LLM_MTP_N_MAX=${LLM_MTP_N_MAX:-3}
+LLM_MTP_P_SPLIT=${LLM_MTP_P_SPLIT:-0.15}
+
+LLM_MTP_DRAFT_ENABLED=${LLM_MTP_DRAFT_ENABLED:-auto}
+LLM_MTP_DRAFT_MODEL=""
+LLM_MTP_DRAFT_N_MAX=3
+
+LLM_NGRAM_TYPE=ngram-mod  # options: ngram-mod, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-cache
+LLM_NGRAM_ENABLED=off
+LLM_NGRAM_N_MAX=12
+LLM_NGRAM_N_MIN=3
+LLM_NGRAM_N_MATCH=24
+
+# ─── DiffusionGemma ──────────────────────────────────────────────
+# Launcher: llm-server-diffusion (uses llama-diffusion-gemma-server)
+LLM_DIFFUSION_PORT=8081
+
+# Diffusion parameters
+LLM_DIFFUSION_STEPS=48
+LLM_DIFFUSION_ALGORITHM=4  # confidence-based
+LLM_DIFFUSION_ALG_TEMP=0.7  # higher temp to prevent mode collapse
+LLM_DIFFUSION_EPS=0.0
+LLM_DIFFUSION_SELF_COND_TOP_K=64  # reduced from 256
+LLM_DIFFUSION_VISUAL=off
+
+# ROCm compatibility — GPU features that crash, disabled
+LLM_DIFFUSION_ROCM_FLAGS="--no-diffusion-gpu-sampling --no-diffusion-device-selfcond --no-diffusion-device-denoise-loop"

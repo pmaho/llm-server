@@ -1,0 +1,93 @@
+# ~/.llm-server-lib — Shared helpers for llm-server and llm-server-diffusion
+# Sourced by both scripts. Do not execute directly.
+
+# ─── Load defaults ────────────────────────────────────────────────
+if [[ -f "$HOME/.llmrc" ]]; then
+  source "$HOME/.llmrc"
+else
+  echo "ERROR: ~/.llmrc not found" >&2; exit 1
+fi
+
+# Resolve dirs (handle ~ or variables)
+LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"
+LLAMA_CPP_DIR="${LLAMA_CPP_DIR/#\~/$HOME}"
+LLM_MODEL_DIR="${LLM_MODEL_DIR:-$HOME/models}"
+LLM_MODEL_DIR="${LLM_MODEL_DIR/#\~/$HOME}"
+
+# ─── fzf picker (with numbered fallback) ──────────────────────────
+pick_with_fzf() {
+  local prompt="$1"
+  local items="$2"
+  local preview_cmd="${3:-}"
+
+  if command -v fzf &>/dev/null; then
+    if [[ -n "$preview_cmd" ]]; then
+      echo "$items" | fzf --prompt="$prompt " --no-sort --preview "$preview_cmd" --preview-window=down:3:wrap 2>/dev/null
+    else
+      echo "$items" | fzf --prompt="$prompt " --no-sort 2>/dev/null
+    fi
+  else
+    # Fallback: numbered menu
+    local -a list=()
+    while IFS= read -r line; do
+      list+=("$line")
+    done <<< "$items"
+
+    local i=1
+    for item in "${list[@]}"; do
+      echo "$i) $item"
+      ((++i)) || true
+    done
+    echo ""
+    read -rp "Pick [1-$((i-1))]: " choice
+    [[ -n "$choice" && "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le "${#list[@]}" ]] && echo "${list[$((choice-1))]}" || echo ""
+  fi
+}
+
+# ─── Context size parser ─────────────────────────────────────────
+parse_ctx() {
+  local raw="$1"
+  raw="${raw,,}"
+  case "$raw" in
+    *k)
+      local n="${raw%k}"
+      if [[ -n "$n" ]]; then
+        # Handle floats: 0.5k → 500
+        awk "BEGIN { printf \"%d\n\", $n * 1000 }" 2>/dev/null || echo "$LLM_CTX"
+      else
+        echo "$LLM_CTX"
+      fi
+      ;;
+    *m)
+      # Handle floats: 1.5m → 1500000
+      awk "BEGIN { printf \"%d\n\", ${raw%m} * 1000000 }" 2>/dev/null || echo "$LLM_CTX"
+      ;;
+    *[0-9]) echo "$raw" ;;
+    *)   echo "$LLM_CTX" ;;
+  esac
+}
+
+# ─── Log flags helper ────────────────────────────────────────────
+# Returns --log-disable and/or --log-prefix flags for CMD array.
+# Usage: eval "$(log_flags)"
+log_flags() {
+  local out=""
+  [[ "${LLM_LOG_DISABLE:-off}" == "on" ]] && out+="CMD+=(--log-disable) "
+  [[ "${LLM_LOG_PREFIX:-off}" == "on" ]] && out+="CMD+=(--log-prefix) "
+  echo "$out"
+}
+
+# ─── Device environment setup ─────────────────────────────────────
+# Sets HSA_ENABLE_SDMA, HIP_VISIBLE_DEVICES, or VK_VISIBLE_DEVICES
+# based on backend. Must be called before exec.
+setup_device_env() {
+  case "${LLM_BACKEND:-rocm}" in
+    rocm|rocm-mtp)
+      [[ "${LLM_VMM:-0}" == "1" ]] && export HSA_ENABLE_SDMA=0
+      [[ -n "${LLM_HIP_DEVICES:-}" ]] && export HIP_VISIBLE_DEVICES="$LLM_HIP_DEVICES"
+      ;;
+    vulkan)
+      [[ -n "${LLM_VK_DEVICES:-}" ]] && export VK_VISIBLE_DEVICES="$LLM_VK_DEVICES"
+      ;;
+  esac
+}

@@ -279,8 +279,15 @@ CMD+=("--batch-size" "${LLM_BATCH:-2048}")
 CMD+=("--ubatch-size" "${LLM_UBATCH:-512}")
 CMD+=("--threads" "${LLM_THREADS:-8}")
 CMD+=("--threads-batch" "${LLM_THREADS_BATCH:-16}")
-CMD+=("--cache-type-k" "${LLM_CACHE_TYPE_K:-f16}")
-CMD+=("--cache-type-v" "${LLM_CACHE_TYPE_V:-f16}")
+CMD+=(--cache-type-k "${LLM_CACHE_TYPE_K:-f16}")
+CMD+=(--cache-type-v "${LLM_CACHE_TYPE_V:-f16}")
+CMD+=(--cache-ram "${LLM_CACHE_RAM:-16384}")
+if [[ "${LLM_SLOTS:-on}" == "on" ]]; then
+  CMD+=(--slots)
+else
+  CMD+=(--no-slots)
+fi
+[[ "${LLM_CONT_BATCHING:-on}" == "on" ]] && CMD+=(--cont-batching)
 
 # Jinja chat template
 LLM_CHAT_TEMPLATE="${LLM_CHAT_TEMPLATE:-$HOME/qwen_chat_template.jinja}"
@@ -290,6 +297,9 @@ fi
 
 CMD+=(--flash-attn "${LLM_FLASH_ATTN:-auto}")
 [[ "${LLM_WARMUP:-off}" == "on" ]] && CMD+=(--warmup) || CMD+=(--no-warmup)
+
+# Cache idle slots (disable for large ctx to avoid OOM on save)
+[[ "${LLM_CACHE_IDLE_SLOTS:-off}" == "on" ]] && CMD+=(--cache-idle-slots) || CMD+=(--no-cache-idle-slots)
 
 # Log flags (from library)
 eval "$(log_flags)"
